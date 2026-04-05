@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <link rel="stylesheet" href="/static/style.css">
+    <script>
+        async function fetchCodes() {
+            const res = await fetch("/codes");
+            if (!res.ok) return;
+
+            const data = await res.json();
+            const container = document.getElementById("codes");
+            container.innerHTML = "";
+
+            data.forEach(entry => {
+                const div = document.createElement("div");
+                div.className = "card";
+
+                div.innerHTML = `
+                    <p>${entry.label}</p>
+                    <h2 onclick="copy('${entry.code}')">${entry.code}</h2>
+                `;
+
+                container.appendChild(div);
+            });
+        }
+
+        function copy(text) {
+            navigator.clipboard.writeText(text);
+        }
+
+        function startUpdater() {
+            fetchCodes();
+
+            const now = Math.floor(Date.now() / 1000);
+            const delay = 30 - (now % 30);
+
+            setTimeout(() => {
+                fetchCodes();
+                setInterval(fetchCodes, 30000);
+            }, delay * 1000);
+
+            startTimer();
+        }
+
+        function startTimer() {
+            const el = document.getElementById("timer");
+
+            setInterval(() => {
+                const now = Math.floor(Date.now() / 1000);
+                const remaining = 30 - (now % 30);
+
+                el.textContent = "⏳ " + remaining + "s";
+
+                if (remaining <= 5) {
+                    el.style.color = "#ff4d6d";
+                } else {
+                    el.style.color = "#d8aaff";
+                }
+            }, 1000);
+        }
+
+        window.onload = startUpdater;
+    </script>
+</head>
+<body>
+<div class="container">
+    <h1>2FA CODES</h1>
+
+    <form method="POST">
+        <input name="label" placeholder="Account label">
+        <input name="secret" placeholder="Secret key">
+        <button type="submit">Add</button>
+    </form>
+
+    <div id="timer"></div>
+    <div id="codes"></div>
+</div>
+</body>
+</html>

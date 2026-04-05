@@ -1,0 +1,61 @@
+body {
+    background: linear-gradient(135deg, #2a003f, #4b0082);
+    font-family: Arial, sans-serif;
+    color: white;
+    text-align: center;
+}
+
+.container {
+    margin-top: 50px;
+}
+
+input {
+    padding: 10px;
+    margin: 5px;
+    border-radius: 8px;
+    border: none;
+    width: 250px;
+}
+
+button {
+    padding: 10px 15px;
+    margin: 5px;
+    border: none;
+    border-radius: 8px;
+    background: #a020f0;
+    color: white;
+    cursor: pointer;
+}
+
+button:hover {
+    background: #c060ff;
+}
+
+.codes {
+    margin-top: 30px;
+}
+
+.card {
+    background: rgba(255, 255, 255, 0.1);
+    padding: 15px;
+    margin: 10px auto;
+    width: 300px;
+    border-radius: 12px;
+}
+
+.card h2 {
+    cursor: pointer;
+    font-size: 28px;
+    color: #e0b3ff;
+}
+
+.secret {
+    font-size: 12px;
+    opacity: 0.7;
+}
+
+#timer {
+font-size: 18px;
+margin: 10px;
+color: #d8aaff;
+}
