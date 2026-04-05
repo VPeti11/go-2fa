@@ -4,7 +4,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,14 +15,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/securecookie"
 	"github.com/pquerna/otp/totp"
+	"golang.org/x/crypto/argon2"
 )
 
+var hashKey = securecookie.GenerateRandomKey(64)
+var blockKey = securecookie.GenerateRandomKey(32)
+var s = securecookie.New(hashKey, blockKey)
+
 var templates = template.Must(template.ParseGlob("html/*.html"))
-var sessionPassword string
 
 type Stored struct {
 	Data string `json:"data"`
+	Salt string `json:"salt"`
 }
 
 type Entry struct {
@@ -31,162 +36,176 @@ type Entry struct {
 	Secret string `json:"secret"`
 }
 
-func deriveKey(password string) []byte {
-	hash := sha256.Sum256([]byte(password))
-	return hash[:]
+func deriveKey(password string, salt []byte) []byte {
+	return argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
 }
 
-func encrypt(data, password string) string {
-	key := deriveKey(password)
-
-	block, _ := aes.NewCipher(key)
-	gcm, _ := cipher.NewGCM(block)
-
+func encrypt(data, password string, salt []byte) (string, error) {
+	key := deriveKey(password, salt)
+	block, err := aes.NewCipher(key)
+	if err != nil { return "", err }
+	gcm, err := cipher.NewGCM(block)
+	if err != nil { return "", err }
 	nonce := make([]byte, gcm.NonceSize())
-	io.ReadFull(rand.Reader, nonce)
-
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil { return "", err }
 	ciphertext := gcm.Seal(nonce, nonce, []byte(data), nil)
-	return hex.EncodeToString(ciphertext)
+	return hex.EncodeToString(ciphertext), nil
 }
 
-func decrypt(enc, password string) string {
-	key := deriveKey(password)
-
+func decrypt(enc, password string, salt []byte) string {
+	if password == "" { return "" }
+	key := deriveKey(password, salt)
 	data, err := hex.DecodeString(enc)
-	if err != nil {
-		return ""
-	}
-
-	block, _ := aes.NewCipher(key)
-	gcm, _ := cipher.NewGCM(block)
-
+	if err != nil { return "" }
+	block, err := aes.NewCipher(key)
+	if err != nil { return "" }
+	gcm, err := cipher.NewGCM(block)
+	if err != nil { return "" }
 	nonceSize := gcm.NonceSize()
+	if len(data) < nonceSize { return "" }
 	nonce, ciphertext := data[:nonceSize], data[nonceSize:]
-
 	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return ""
-	}
-
+	if err != nil { return "" }
 	return string(plain)
 }
 
-func loadEntries() []Entry {
+func loadEntries(password string) ([]Entry, error) {
 	file, err := os.ReadFile("store.json")
-	if err != nil {
-		return []Entry{}
-	}
-
+	if err != nil { return []Entry{}, nil }
 	var stored Stored
-	json.Unmarshal(file, &stored)
+	if err := json.Unmarshal(file, &stored); err != nil { return nil, err }
 
-	decrypted := decrypt(stored.Data, sessionPassword)
-	if decrypted == "" {
-		return []Entry{}
+	salt, _ := hex.DecodeString(stored.Salt)
+	decrypted := decrypt(stored.Data, password, salt)
+
+	if decrypted == "" && stored.Data != "" {
+		return nil, fmt.Errorf("decryption failed")
 	}
-
 	var entries []Entry
-	json.Unmarshal([]byte(decrypted), &entries)
-	return entries
-}
-
-func saveEntries(entries []Entry) {
-	data, _ := json.Marshal(entries)
-	enc := encrypt(string(data), sessionPassword)
-
-	out, _ := json.Marshal(Stored{Data: enc})
-	os.WriteFile("store.json", out, 0600)
-}
-
-func generateCode(secret string) string {
-	secret = strings.ToUpper(strings.ReplaceAll(secret, " ", ""))
-
-	code, err := totp.GenerateCode(secret, time.Now())
-	if err != nil {
-		return "Invalid"
+	if decrypted != "" {
+		json.Unmarshal([]byte(decrypted), &entries)
 	}
-
-	return code
+	return entries, nil
 }
 
-func isLoggedIn(r *http.Request) bool {
-	cookie, err := r.Cookie("session")
-	return err == nil && cookie.Value == "ok"
+func saveEntries(entries []Entry, password string) {
+	if password == "" { return }
+
+	salt := make([]byte, 16)
+	rand.Read(salt)
+
+	data, _ := json.Marshal(entries)
+	enc, err := encrypt(string(data), password, salt)
+	if err != nil { return }
+
+	out, _ := json.Marshal(Stored{
+		Data: enc,
+		Salt: hex.EncodeToString(salt),
+	})
+
+	tmpFile := "store.json.tmp"
+	if err := os.WriteFile(tmpFile, out, 0600); err != nil { return }
+	os.Rename(tmpFile, "store.json")
+}
+
+func getPassword(r *http.Request) string {
+	if cookie, err := r.Cookie("session"); err == nil {
+		var value string
+		if err = s.Decode("session", cookie.Value, &value); err == nil {
+			return value
+		}
+	}
+	return ""
 }
 
 func loginHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
-		sessionPassword = r.FormValue("password")
-
-		http.SetCookie(w, &http.Cookie{
-			Name:  "session",
-			Value: "ok",
-			Path:  "/",
-		})
-
+		password := r.FormValue("password")
+		if encoded, err := s.Encode("session", password); err == nil {
+			http.SetCookie(w, &http.Cookie{
+				Name: "session", Value: encoded, Path: "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-
 	templates.ExecuteTemplate(w, "login.html", nil)
 }
 
 func indexHandler(w http.ResponseWriter, r *http.Request) {
-	if !isLoggedIn(r) {
+	pwd := getPassword(r)
+	if pwd == "" {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
 
-	entries := loadEntries()
+	entries, err := loadEntries(pwd)
+	if err != nil {
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+		http.Redirect(w, r, "/login?error=wrong_pass", http.StatusSeeOther)
+		return
+	}
 
 	if r.Method == http.MethodPost {
 		label := r.FormValue("label")
 		secret := r.FormValue("secret")
-
 		if label != "" && secret != "" {
 			entries = append(entries, Entry{label, secret})
-			saveEntries(entries)
+			saveEntries(entries, pwd)
 		}
-
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-
 	templates.ExecuteTemplate(w, "index.html", nil)
 }
 
 func codesHandler(w http.ResponseWriter, r *http.Request) {
-	if !isLoggedIn(r) {
+	pwd := getPassword(r)
+	if pwd == "" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
 
-	entries := loadEntries()
+	entries, err := loadEntries(pwd)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 
-	type View struct {
+	var result []struct {
 		Label string `json:"label"`
 		Code  string `json:"code"`
 	}
-
-	var result []View
 	for _, e := range entries {
-		result = append(result, View{
-			Label: e.Label,
-			Code:  generateCode(e.Secret),
-		})
+		result = append(result, struct {
+			Label string `json:"label"`
+			Code  string `json:"code"`
+		}{e.Label, generateCode(e.Secret)})
 	}
-
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
 
+func logoutHandler(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func generateCode(secret string) string {
+	secret = strings.ToUpper(strings.ReplaceAll(secret, " ", ""))
+	code, err := totp.GenerateCode(secret, time.Now())
+	if err != nil { return "Invalid" }
+	return code
+}
+
 func main() {
 	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
-
 	http.HandleFunc("/", indexHandler)
 	http.HandleFunc("/login", loginHandler)
+	http.HandleFunc("/logout", logoutHandler)
 	http.HandleFunc("/codes", codesHandler)
-
 	fmt.Println("Running at http://localhost:4587")
 	log.Fatal(http.ListenAndServe("127.0.0.1:4587", nil))
 }
